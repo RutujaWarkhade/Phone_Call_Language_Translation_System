@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceBridge – speak your language, be heard in theirs</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hind:wght@400;500;700&display=swap">
+<style>
+:root{--bg:#eef1f6;--ink:#14213d;--muted:#5b6785;--you:#0f766e;--them:#f2a900;--card:#fff;--line:#d5dbe8}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1424;--ink:#eef1f6;--muted:#9aa5c4;--card:#18203a;--line:#2a3558}}
+*{box-sizing:border-box}
+body{margin:0;font-family:Hind,system-ui,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;display:flex;justify-content:center}
+main{width:100%;max-width:720px;padding:24px 16px 120px}
+h1{font-size:2rem;margin:8px 0 4px}
+p.sub{color:var(--muted);margin:0 0 24px;max-width:48ch}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+label{display:block;font-weight:500;margin:12px 0 4px}
+input,select{width:100%;padding:12px;font:inherit;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:12px 20px;cursor:pointer;background:var(--ink);color:var(--bg)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--them);outline-offset:2px}
+#joinBtn{margin-top:18px;width:100%}
+#call{display:none}
+#status{margin-bottom:12px;color:var(--muted)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--muted);margin-right:8px}
+.dot.live{background:var(--you);animation:pulse 1.4s infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.dot.live{animation:none}}
+#log{display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:12px 14px;border-radius:14px;line-height:1.4;background:var(--card)}
+.msg small{display:block;color:var(--muted);margin-top:4px}
+.msg.you{align-self:flex-start;border-left:6px solid var(--you)}
+.msg.them{align-self:flex-end;border-right:6px solid var(--them);text-align:right}
+.msg.interim{opacity:.55}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:14px;display:none;justify-content:center;gap:12px}
+#mic.on{background:var(--you);color:#fff}
+#leave{background:transparent;color:var(--ink);border:1px solid var(--line)}
+#err{color:#b42318;min-height:1.2em}
+</style>
+</head>
+<body>
+<main>
+  <h1>VoiceBridge</h1>
+  <p class="sub">Speak in your language. Your friend hears you in theirs, as you talk.</p>
+
+  <section id="join" class="panel">
+    <label for="name">Your name</label><input id="name" autocomplete="name">
+    <label for="room">Room code (share it with the other person)</label><input id="room" placeholder="e.g. shirdi42">
+    <label for="lang">I speak</label><select id="lang"></select>
+    <button id="joinBtn">Join call</button>
+    <p id="err" role="alert"></p>
+    <p class="sub">Use Chrome or Edge, and wear headphones so the speaker doesn't feed back into the mic.</p>
+  </section>
+
+  <section id="call">
+    <div id="status"><span class="dot" id="dot"></span><span id="peerText">Waiting for the other person…</span></div>
+    <div id="log" aria-live="polite"></div>
+  </section>
+</main>
+<div class="bar" id="bar">
+  <button id="mic">Mute mic</button>
+  <button id="leave">Leave call</button>
+</div>
+
+<script>
+const LANGS={en:{n:"English",l:"en-IN"},hi:{n:"हिन्दी (Hindi)",l:"hi-IN"},mr:{n:"मराठी (Marathi)",l:"mr-IN"}};
+const $=id=>document.getElementById(id);
+let ws,rec,myLang,micOn=true,speaking=false,interimEl=null,theirEl=null;
+
+for(const k in LANGS) $("lang").add(new Option(LANGS[k].n,k));
+$("name").value=localStorage.getItem("vb_name")||"";
+$("room").value=new URLSearchParams(location.search).get("room")||"";
+
+$("joinBtn").onclick=()=>{
+  new Audio("data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=").play().catch(()=>{});
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){$("err").textContent="This browser has no speech recognition. Open the site in Chrome or Edge.";return}
+  const name=$("name").value.trim(),room=$("room").value.trim();
+  if(!name||!room){$("err").textContent="Enter your name and a room code.";return}
+  localStorage.setItem("vb_name",name);
+  myLang=$("lang").value;
+  const proto=location.protocol==="https:"?"wss":"ws";
+  ws=new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(room)}/${encodeURIComponent(name)}?lang=${myLang}`);
+  ws.onopen=()=>{$("join").style.display="none";$("call").style.display="block";$("bar").style.display="flex";micOn=true;startRec(SR)};
+  ws.onmessage=e=>handle(JSON.parse(e.data));
+  ws.onclose=()=>{stopRec();$("peerText").textContent="Call ended";$("dot").className="dot"};
+};
+
+function startRec(SR){
+  rec=new SR();rec.lang=LANGS[myLang].l;rec.continuous=true;rec.interimResults=true;
+  rec.onresult=e=>{
+    if(speaking||!micOn)return;
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const r=e.results[i],text=r[0].transcript.trim(),final=r.isFinal;
+      if(!text)continue;
+      if(final&&ws.readyState===1)ws.send(JSON.stringify({type:"speech",text,final:true}));
+      showYou(text,final);
+    }
+  };
+  rec.onend=()=>{if(micOn&&ws.readyState===1)setTimeout(()=>{try{rec.start()}catch(_){}},400)};
+  rec.onerror=e=>{$("peerText").textContent="Mic problem: "+e.error};
+  rec.start();
+}
+function stopRec(){micOn=false;try{rec&&rec.stop()}catch(_){}}
+
+function showYou(text,final){
+  if(!interimEl)interimEl=add("you",text);
+  interimEl.firstChild.textContent=text;
+  interimEl.classList.toggle("interim",!final);
+  if(final)interimEl=null;
+}
+function add(cls,text,note){
+  const d=document.createElement("div");d.className="msg "+cls;
+  const t=document.createElement("span");t.textContent=text;d.append(t);
+  if(note!==undefined){const s=document.createElement("small");s.textContent=note;d.append(s)}
+  $("log").append(d);d.scrollIntoView({block:"end"});return d;
+}
+
+function handle(m){
+  if(m.type==="presence"){
+    const other=m.peers.length>1;
+    $("dot").className="dot"+(other?" live":"");
+    $("peerText").textContent=other?"Connected – start talking":"Waiting for the other person…";
+  }else if(m.type==="error"){
+    $("err").textContent=m.message;$("join").style.display="block";$("call").style.display="none";$("bar").style.display="none";
+  }else if(m.type==="notice"){
+    $("peerText").textContent=m.message;
+  }else if(m.type==="translation"){
+    const d=add("them",m.translated,m.from+" said: "+m.original);
+    const b=document.createElement("button");
+    b.textContent="Play voice";
+    b.style.cssText="margin-top:8px;padding:6px 12px;font-size:.85rem";
+    b.onclick=()=>speak(m.translated,m.tgt_lang);
+    d.append(b);
+    speak(m.translated,m.tgt_lang);
+  }
+}
+
+function speak(text,code){
+  if(!text)return;
+  speaking=true;
+  let finished=false;
+  const done=()=>{if(!finished){finished=true;speaking=false}};
+  const a=new Audio("/api/tts?lang="+code+"&text="+encodeURIComponent(text));
+  a.onended=done;
+  a.onerror=()=>{$("peerText").textContent="Voice file failed to load";done()};
+  a.play()
+    .then(()=>{$("peerText").textContent="Playing translated voice…"})
+    .catch(err=>{$("peerText").textContent="Browser blocked sound ("+err.name+"). Click Play voice on the message.";done()});
+  setTimeout(done,20000);
+}
+
+$("mic").onclick=()=>{
+  micOn=!micOn;$("mic").textContent=micOn?"Mute mic":"Unmute mic";$("mic").classList.toggle("on",!micOn);
+  if(micOn){try{rec.start()}catch(_){}}else rec.stop();
+};
+$("leave").onclick=()=>{stopRec();ws&&ws.close();speechSynthesis.cancel();location.href=location.pathname};
+</script>
+</body>
+</html>
